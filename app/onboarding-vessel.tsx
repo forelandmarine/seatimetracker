@@ -16,7 +16,7 @@ import {
   Alert, KeyboardAvoidingView, Platform,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Stack, useRouter } from 'expo-router';
+import { Stack, useRouter, useLocalSearchParams } from 'expo-router';
 import VesselLookup from '@/components/VesselLookup';
 import { colors } from '@/styles/commonStyles';
 import { useAuth } from '@/contexts/AuthContext';
@@ -30,6 +30,10 @@ type Sector = 'yachting' | 'commercial';
 export default function OnboardingVesselScreen() {
   const router = useRouter();
   const { user } = useAuth();
+  // Opened again from the locked Home (2.5.1): a return visit, not step 1.
+  const params = useLocalSearchParams<{ from?: string }>();
+  const fromLocked = params.from === 'locked_home';
+  const entry = fromLocked ? 'locked_home' : 'signup';
   const isDark = useColorScheme() === 'dark';
   const s = createStyles(isDark);
 
@@ -64,7 +68,7 @@ export default function OnboardingVesselScreen() {
       }
       if (live) {
         setCheckingExisting(false);
-        trackEvent('onboarding_vessel_shown');
+        trackEvent('onboarding_vessel_shown', entry);
       }
     })();
     return () => { live = false; };
@@ -105,7 +109,7 @@ export default function OnboardingVesselScreen() {
       }
       await updateActivation(user.id, { vessel: 'done', vesselId });
       trackEvent('vessel_added', via === 'lookup' ? 'lookup' : 'manual');
-      trackEvent('onboarding_vessel_confirmed', `${via}${result?.activity ? ':stat' : ''}`);
+      trackEvent('onboarding_vessel_confirmed', `${via}${result?.activity ? ':stat' : ''}${fromLocked ? ':locked_home' : ''}`);
       log('[OnboardingVessel] Boat saved:', vesselName);
       router.replace('/');
     } catch (e: any) {
@@ -162,11 +166,30 @@ export default function OnboardingVesselScreen() {
     save(candidate, 'mmsi', r);
   };
 
-  const skip = async () => {
+  const doSkip = async () => {
     if (!user?.id) return;
-    trackEvent('onboarding_vessel_skipped');
+    trackEvent('onboarding_vessel_skipped', 'confirmed');
     await updateActivation(user.id, { vessel: 'skipped' });
     router.replace('/');
+  };
+
+  // 2.5.1: skipping asks once. Without a boat there is nothing to track, and
+  // the name alone is usually enough to find it.
+  const skip = () => {
+    if (fromLocked) {
+      trackEvent('onboarding_vessel_skipped', 'locked_home');
+      if (router.canGoBack()) router.back(); else router.replace('/');
+      return;
+    }
+    trackEvent('onboarding_vessel_skipped', 'prompt');
+    Alert.alert(
+      'Skip your boat?',
+      "SeaTime Tracker logs your sea time from your boat's AIS, so without a boat there is nothing to track. The boat's name is usually enough to find it.",
+      [
+        { text: 'Skip for now', style: 'destructive', onPress: () => { doSkip(); } },
+        { text: 'Find my boat', style: 'cancel' },
+      ],
+    );
   };
 
   if (checkingExisting) {
@@ -183,7 +206,13 @@ export default function OnboardingVesselScreen() {
       <Stack.Screen options={{ headerShown: false, gestureEnabled: false }} />
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
         <ScrollView ref={scrollRef} contentContainerStyle={s.content} keyboardShouldPersistTaps="handled">
-          <Text style={s.step}>Step 1 of 3</Text>
+          {fromLocked ? (
+            <TouchableOpacity onPress={skip} style={s.back} accessibilityRole="button" accessibilityLabel="Back">
+              <Text style={s.backText}>‹ Back</Text>
+            </TouchableOpacity>
+          ) : (
+            <Text style={s.step}>Step 1 of 3</Text>
+          )}
           <Text style={s.title}>Find your boat</Text>
           <Text style={s.body}>
             SeaTime Tracker logs your sea time from your boat's AIS, so we start with the boat. Search by name, or enter its MMSI.
@@ -240,7 +269,7 @@ export default function OnboardingVesselScreen() {
           )}
 
           <TouchableOpacity onPress={skip} style={s.skip} disabled={!!busy} accessibilityRole="button">
-            <Text style={s.skipText}>I don't have my boat details now</Text>
+            <Text style={s.skipText}>{fromLocked ? 'Not now' : "I don't have my boat details now"}</Text>
           </TouchableOpacity>
         </ScrollView>
       </KeyboardAvoidingView>
@@ -264,6 +293,8 @@ function createStyles(isDark: boolean) {
     container: { flex: 1, backgroundColor: isDark ? colors.background : colors.backgroundLight },
     center: { alignItems: 'center', justifyContent: 'center' },
     content: { padding: 20, paddingBottom: 48 },
+    back: { alignSelf: 'flex-start', paddingVertical: 8, marginTop: 4 },
+    backText: { fontSize: 17, fontWeight: '600', color: colors.primary },
     step: { fontSize: 13, fontWeight: '700', color: colors.primary, letterSpacing: 0.5, marginTop: 8 },
     title: { fontSize: 28, fontWeight: '700', color: text, marginTop: 6 },
     body: { fontSize: 16, lineHeight: 22, color: text2, marginTop: 8, marginBottom: 20 },
