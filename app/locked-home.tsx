@@ -15,6 +15,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useSubscription } from '@/contexts/SubscriptionContext';
 import { BoatActivityCard, useActivationBoat, useFreeTrial } from '@/components/ActivationBoat';
 import { trackEvent } from '@/utils/appEvents';
+import { IconSymbol } from '@/components/IconSymbol';
 
 export default function LockedHomeScreen() {
   const router = useRouter();
@@ -73,18 +74,28 @@ export default function LockedHomeScreen() {
           </>
         ) : (
           <>
-            <Text style={s.title}>Add your boat when you're ready</Text>
+            {/* 2.5.1: no boat yet. Lead with adding it, and show what tracking gives. */}
+            <Text style={s.title}>Add your boat to start</Text>
             <Text style={s.body}>
-              SeaTime Tracker logs your passages from your boat's AIS. Add it now, or start your trial and add it later.
+              SeaTime Tracker works from your boat's AIS. Once your boat is added:
             </Text>
-            <TouchableOpacity style={s.secondary} onPress={() => router.push('/onboarding-vessel' as any)} accessibilityRole="button">
-              <Text style={s.secondaryText}>Add your boat</Text>
+            <View style={s.preview}>
+              {PREVIEW.map((r) => (
+                <View key={r.ios} style={s.previewRow}>
+                  <IconSymbol ios_icon_name={r.ios} android_material_icon_name={r.android as any} size={20} color={colors.primary} />
+                  <Text style={s.previewText}>{r.text}</Text>
+                </View>
+              ))}
+            </View>
+            <TouchableOpacity style={s.primary} onPress={() => router.push('/onboarding-vessel?from=locked_home' as any)} accessibilityRole="button">
+              <Text style={s.primaryText}>Add your boat</Text>
             </TouchableOpacity>
+            <Text style={s.hint}>Search by name. No MMSI needed.</Text>
           </>
         )}
 
-        <TouchableOpacity style={s.primary} onPress={openPaywall} accessibilityRole="button">
-          <Text style={s.primaryText}>{cta}</Text>
+        <TouchableOpacity style={boat || loading ? s.primary : s.secondary} onPress={openPaywall} accessibilityRole="button">
+          <Text style={boat || loading ? s.primaryText : s.secondaryText}>{cta}</Text>
         </TouchableOpacity>
 
         <TouchableOpacity onPress={confirmSignOut} style={s.link} accessibilityRole="button">
@@ -94,6 +105,12 @@ export default function LockedHomeScreen() {
     </SafeAreaView>
   );
 }
+
+const PREVIEW = [
+  { ios: 'ferry.fill', android: 'directions-boat', text: 'Passages logged automatically from AIS' },
+  { ios: 'calendar', android: 'calendar-today', text: 'Sea days counted toward your next certificate' },
+  { ios: 'doc.text.fill', android: 'description', text: 'Records ready for your testimonials and logbook' },
+] as const;
 
 function createStyles(isDark: boolean) {
   const text = isDark ? colors.text : colors.textLight;
@@ -110,6 +127,10 @@ function createStyles(isDark: boolean) {
     body: { fontSize: 15, lineHeight: 21, color: text2, marginBottom: 16 },
     primary: { backgroundColor: colors.primary, borderRadius: 12, paddingVertical: 16, alignItems: 'center', minHeight: 56, justifyContent: 'center' },
     primaryText: { color: colors.white, fontSize: 17, fontWeight: '700', textAlign: 'center', paddingHorizontal: 12 },
+    preview: { marginBottom: 20, gap: 12 },
+    previewRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+    previewText: { flex: 1, fontSize: 15, lineHeight: 21, color: text },
+    hint: { fontSize: 13, color: text2, textAlign: 'center', marginTop: 8, marginBottom: 20 },
     secondary: { borderWidth: 1.5, borderColor: colors.primary, borderRadius: 12, paddingVertical: 14, alignItems: 'center', marginBottom: 16 },
     secondaryText: { color: colors.primary, fontSize: 16, fontWeight: '600' },
     link: { alignItems: 'center', paddingVertical: 16, marginTop: 8 },
