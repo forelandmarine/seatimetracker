@@ -1,8 +1,9 @@
 /**
  * Days abroad: a Schengen area calendar.
  *
- * Crew tap days on the calendar to log time in the Schengen area (no country
- * needed). The screen shows days used and left in the rolling 180-day window,
+ * Crew tap a day to open a trip editor (arrival, number of days, note) and
+ * log time in the Schengen area (no country needed). Tapping a logged day
+ * edits or deletes that trip. The screen shows days used and left in the rolling 180-day window,
  * and an example: arrive on a date, latest day to leave. Logged by hand only.
  * The 90/180 count is worked out here from the user's stays. Stays logged in
  * 2.5.0 against a Schengen country still count. New days are saved as stays
@@ -20,6 +21,10 @@ import {
   Alert,
   Linking,
   Platform,
+  Modal,
+  TextInput,
+  KeyboardAvoidingView,
+  StyleSheet,
   useColorScheme,
 } from 'react-native';
 import { useFocusEffect } from 'expo-router';
@@ -80,9 +85,15 @@ export default function DaysAbroadScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [failed, setFailed] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [rangeStart, setRangeStart] = useState<string | null>(null);
   const [arrive, setArrive] = useState(today);
   const [showPicker, setShowPicker] = useState(false);
+  // Trip editor: `editing` is the stay being edited, or null for a new trip.
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editing, setEditing] = useState<PresenceStay | null>(null);
+  const [tripStart, setTripStart] = useState(today);
+  const [tripDays, setTripDays] = useState('1');
+  const [tripNote, setTripNote] = useState('');
+  const [showStartPicker, setShowStartPicker] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -99,7 +110,10 @@ export default function DaysAbroadScreen() {
 
   useFocusEffect(useCallback(() => { load(); }, [load]));
 
-  const schengenStays = useMemo(() => stays.filter(isSchengenStay), [stays]);
+  const schengenStays = useMemo(
+    () => stays.filter(isSchengenStay).sort((a, b) => b.start_date.localeCompare(a.start_date)),
+    [stays],
+  );
 
   /** Every logged Schengen day, as day numbers. Open stays run to today. */
   const days = useMemo(() => {
@@ -121,82 +135,78 @@ export default function DaysAbroadScreen() {
     days.forEach((n) => {
       m[fromNum(n)] = { selected: true, selectedColor: colors.primary };
     });
-    if (rangeStart) m[rangeStart] = { selected: true, selectedColor: colors.warning };
     return m;
-  }, [days, rangeStart]);
+  }, [days]);
 
   const run = async (work: () => Promise<unknown>) => {
     setSaving(true);
     try {
       await work();
       await load();
+      return true;
     } catch (e: any) {
       logError('[DaysAbroad] Save failed:', e?.message || e);
-      Alert.alert('Not saved', 'Please check your connection and try again.');
+      Alert.alert('Not saved', e?.message || 'Please check your connection and try again.');
+      return false;
     } finally {
       setSaving(false);
     }
   };
 
-  /** Take one day out of whichever stay covers it, splitting the stay if needed. */
-  const removeDay = (day: string) => {
-    const n = toNum(day);
-    const hits = schengenStays.filter((s) => toNum(s.start_date) <= n && n <= toNum(s.end_date ?? today));
-    run(async () => {
-      for (const s of hits) {
-        const start = s.start_date;
-        const end = s.end_date ?? today;
-        if (start === day && end === day) await deleteStay(s.id);
-        else if (start === day) await updateStay(s.id, { start_date: addDays(day, 1), end_date: s.end_date });
-        else if (end === day) await updateStay(s.id, { start_date: start, end_date: addDays(day, -1) });
-        else {
-          await updateStay(s.id, { start_date: start, end_date: addDays(day, -1) });
-          await addStay({ country_code: s.country_code, start_date: addDays(day, 1), end_date: s.end_date, kind: 'ashore', counts_tax: s.counts_tax });
-        }
-      }
-    });
+  const tripLength = (s: PresenceStay) => toNum(s.end_date ?? today) - toNum(s.start_date) + 1;
+  const tripTitle = (s: PresenceStay) => (s.note && s.note !== 'Schengen area' ? s.note : 'Trip');
+
+  const openEditor = (stay: PresenceStay | null, start: string) => {
+    setEditing(stay);
+    setTripStart(stay ? stay.start_date : start);
+    setTripDays(String(stay ? tripLength(stay) : 1));
+    setTripNote(stay && stay.note !== 'Schengen area' ? stay.note ?? '' : '');
+    setShowStartPicker(false);
+    setEditorOpen(true);
   };
 
-  const addRange = (a: string, b: string) => {
-    const [start, end] = a <= b ? [a, b] : [b, a];
-    // The backend refuses overlapping stays, so only save the runs of days no stay covers yet.
-    const taken = new Set<number>();
-    for (const s of stays) {
-      const e = toNum(s.end_date ?? today);
-      for (let d = toNum(s.start_date); d <= e; d++) taken.add(d);
+  const parsedDays = Math.max(1, Math.min(365, parseInt(tripDays, 10) || 1));
+  const tripEnd = addDays(tripStart, parsedDays - 1);
+
+  const saveTrip = async () => {
+    const a = toNum(tripStart);
+    const b = toNum(tripEnd);
+    // The backend refuses overlapping stays, so check first and say which one is in the way.
+    const clash = stays.find((s) => s.id !== editing?.id && toNum(s.start_date) <= b && a <= toNum(s.end_date ?? today));
+    if (clash) {
+      const what = isSchengenStay(clash) ? `your trip "${tripTitle(clash)}"` : 'another stay (outside the area or on board)';
+      Alert.alert('Dates overlap', `These dates overlap ${what} from ${pretty(clash.start_date)}. Change the dates or edit that trip.`);
+      return;
     }
-    const runs: Array<[string, string]> = [];
-    let skipped = 0;
-    for (let d = toNum(start); d <= toNum(end); d++) {
-      if (taken.has(d)) { if (!days.has(d)) skipped++; continue; }
-      const last = runs[runs.length - 1];
-      if (last && toNum(last[1]) === d - 1) last[1] = fromNum(d);
-      else runs.push([fromNum(d), fromNum(d)]);
-    }
-    run(async () => {
-      for (const [s, e] of runs) {
-        await addStay({ country_code: SCHENGEN_CODE, start_date: s, end_date: e, kind: 'ashore', counts_tax: false, note: 'Schengen area' });
-      }
-      if (skipped) Alert.alert('Some days skipped', `${skipped} day(s) already have another stay logged (outside the area or on board).`);
-    });
+    const note = tripNote.trim() || null;
+    const ok = await run(() =>
+      editing
+        ? updateStay(editing.id, { start_date: tripStart, end_date: tripEnd, note })
+        : addStay({ country_code: SCHENGEN_CODE, start_date: tripStart, end_date: tripEnd, kind: 'ashore', counts_tax: false, note }),
+    );
+    if (ok) setEditorOpen(false);
+  };
+
+  const removeTrip = () => {
+    if (!editing) return;
+    Alert.alert('Delete trip?', `${tripTitle(editing)}, ${pretty(editing.start_date)}`, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: async () => {
+          const ok = await run(() => deleteStay(editing.id));
+          if (ok) setEditorOpen(false);
+        },
+      },
+    ]);
   };
 
   const onDayPress = ({ dateString }: { dateString: string }) => {
     if (saving) return;
-    if (rangeStart) {
-      const start = rangeStart;
-      setRangeStart(null);
-      addRange(start, dateString);
-      return;
-    }
-    if (days.has(toNum(dateString))) {
-      Alert.alert(pretty(dateString), 'Remove this day from your Schengen days?', [
-        { text: 'Cancel', style: 'cancel' },
-        { text: 'Remove', style: 'destructive', onPress: () => removeDay(dateString) },
-      ]);
-      return;
-    }
-    setRangeStart(dateString);
+    const n = toNum(dateString);
+    const hit = schengenStays.find((s) => toNum(s.start_date) <= n && n <= toNum(s.end_date ?? today));
+    openEditor(hit ?? null, dateString);
   };
 
   if (loading) {
@@ -251,17 +261,22 @@ export default function DaysAbroadScreen() {
             }}
           />
           <Text style={[styles.small, { marginTop: 8 }]}>
-            {saving
-              ? 'Saving...'
-              : rangeStart
-                ? `From ${pretty(rangeStart)}. Tap the last day (or the same day again).`
-                : 'Tap a day, then the last day, to log time in the Schengen area. Tap a logged day to remove it.'}
+            {saving ? 'Saving...' : 'Tap a day to add a trip starting then. Tap a logged day to edit or delete that trip.'}
           </Text>
-          {rangeStart ? (
-            <TouchableOpacity onPress={() => setRangeStart(null)} style={{ marginTop: 8 }}>
-              <Text style={styles.link}>Cancel</Text>
+        </View>
+
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>Trips</Text>
+          {schengenStays.length === 0 ? <Text style={styles.small}>No trips logged yet.</Text> : null}
+          {schengenStays.map((s) => (
+            <TouchableOpacity key={s.id} onPress={() => openEditor(s, s.start_date)} style={{ paddingVertical: 10, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: sub }}>
+              <Text style={styles.body}>{tripTitle(s)}</Text>
+              <Text style={styles.small}>
+                {s.start_date === (s.end_date ?? today) ? pretty(s.start_date) : `${pretty(s.start_date)} to ${pretty(s.end_date ?? today)}`}
+                {`, ${tripLength(s)} day${tripLength(s) === 1 ? '' : 's'}`}
+              </Text>
             </TouchableOpacity>
-          ) : null}
+          ))}
         </View>
 
         <View style={styles.card}>
@@ -294,6 +309,74 @@ export default function DaysAbroadScreen() {
           </Text>
         </TouchableOpacity>
       </ScrollView>
+
+      <Modal visible={editorOpen} transparent animationType="fade" onRequestClose={() => setEditorOpen(false)}>
+        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1, justifyContent: 'center', padding: 20, backgroundColor: 'rgba(0,0,0,0.5)' }}>
+          <View style={[styles.card, { marginTop: 0 }]}>
+            <Text style={styles.cardTitle}>{editing ? 'Edit trip' : 'New trip'}</Text>
+
+            <Text style={styles.small}>Arrive</Text>
+            <TouchableOpacity onPress={() => setShowStartPicker((v) => !v)}>
+              <Text style={[styles.link, { fontSize: 18, marginVertical: 4 }]}>{pretty(tripStart)}</Text>
+            </TouchableOpacity>
+            {showStartPicker ? (
+              <DateTimePicker
+                value={new Date(toNum(tripStart) * 86_400_000)}
+                mode="date"
+                display={Platform.OS === 'ios' ? 'inline' : 'default'}
+                onChange={(_e, d) => {
+                  if (Platform.OS !== 'ios') setShowStartPicker(false);
+                  if (d) setTripStart(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`);
+                }}
+              />
+            ) : null}
+
+            <Text style={[styles.small, { marginTop: 8 }]}>Days in the area (1 for a day trip)</Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', marginVertical: 4 }}>
+              <TouchableOpacity onPress={() => setTripDays(String(Math.max(1, parsedDays - 1)))} style={{ padding: 8 }}>
+                <Text style={[styles.link, { fontSize: 24 }]}>-</Text>
+              </TouchableOpacity>
+              <TextInput
+                value={tripDays}
+                onChangeText={(v) => setTripDays(v.replace(/[^0-9]/g, ''))}
+                keyboardType="number-pad"
+                maxLength={3}
+                style={{ minWidth: 60, textAlign: 'center', fontSize: 20, color: text, borderWidth: 1, borderColor: sub, borderRadius: 8, paddingVertical: 6 }}
+              />
+              <TouchableOpacity onPress={() => setTripDays(String(Math.min(365, parsedDays + 1)))} style={{ padding: 8 }}>
+                <Text style={[styles.link, { fontSize: 24 }]}>+</Text>
+              </TouchableOpacity>
+            </View>
+            <Text style={styles.small}>Leave {pretty(tripEnd)}</Text>
+
+            <Text style={[styles.small, { marginTop: 12 }]}>Note</Text>
+            <TextInput
+              value={tripNote}
+              onChangeText={setTripNote}
+              placeholder="e.g. Palma refit, crew visa run"
+              placeholderTextColor={sub}
+              maxLength={80}
+              style={{ fontSize: 16, color: text, borderWidth: 1, borderColor: sub, borderRadius: 8, padding: 10, marginTop: 4 }}
+            />
+
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginTop: 20 }}>
+              {editing ? (
+                <TouchableOpacity onPress={removeTrip} disabled={saving}>
+                  <Text style={[styles.link, { color: colors.error }]}>Delete</Text>
+                </TouchableOpacity>
+              ) : <View />}
+              <View style={{ flexDirection: 'row', gap: 24 }}>
+                <TouchableOpacity onPress={() => setEditorOpen(false)} disabled={saving}>
+                  <Text style={styles.link}>Cancel</Text>
+                </TouchableOpacity>
+                <TouchableOpacity onPress={saveTrip} disabled={saving}>
+                  <Text style={[styles.link, { fontWeight: 'bold' }]}>{saving ? 'Saving...' : 'Save'}</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
     </View>
   );
 }
