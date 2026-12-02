@@ -14,6 +14,7 @@ import { sendPushToUser } from "../utils/push.js";
 import { noteAisIdentity, recordMmsiChange } from "../services/vesselIdentity.js";
 import { extendableStatuses } from "../utils/passageRefinement.js";
 import { isInShiftMode } from "../services/shifts.js";
+import { assessFixFreshness, loadPriorChecks } from "../utils/aisFreshness.js";
 
 const MOVING_SPEED_THRESHOLD = 2; // knots
 const MYSHIPTRACKING_API_URL = 'https://api.myshiptracking.com/api/v2/vessel';
@@ -1393,6 +1394,18 @@ export function register(app: App, fastify: FastifyInstance) {
 
     // Store the AIS check result
     const check_time = new Date();
+
+    // Stale AIS guard (see utils/aisFreshness.ts): a frozen "last known" fix that
+    // still reports underway speed must not open a passage.
+    const freshness = assessFixFreshness({
+      now: check_time,
+      speedKnots: ais_data.speed_knots,
+      latitude: ais_data.latitude,
+      longitude: ais_data.longitude,
+      fixTime: ais_data.timestamp,
+      priorChecks: await loadPriorChecks(app, vesselId),
+    });
+    const lifecycleMoving = ais_data.is_moving && !freshness.stale;
     // CTV/workboat prep — flag-gated, null-safe, never throws (returns {} when off).
     const seaArea = classifyFixForStorage(ais_data.latitude, ais_data.longitude, check_time);
     const [ais_check] = await app.db
@@ -1523,7 +1536,7 @@ export function register(app: App, fastify: FastifyInstance) {
     // A pending entry the scheduler is still growing (end_time within the last
     // few hours) already covers this passage; opening another would overlap it.
     const ACTIVE_PASSAGE_WINDOW_MS = 3 * 60 * 60 * 1000;
-    const activePassage = open_entry.length === 0 && ais_data.is_moving
+    const activePassage = open_entry.length === 0 && lifecycleMoving
       ? await app.db
           .select({ id: schema.sea_time_entries.id })
           .from(schema.sea_time_entries)
@@ -1538,7 +1551,14 @@ export function register(app: App, fastify: FastifyInstance) {
           .limit(1)
       : [];
 
-    if (ais_data.is_moving) {
+    if (freshness.stale && !freshness.dead) {
+      // Stale but recent: the vessel may only be out of coverage for a while.
+      // Open nothing and close nothing until a fresh fix or a day of silence.
+      app.logger.info(
+        { vesselId, reason: freshness.reason, staleSince: freshness.staleSince?.toISOString() },
+        'Stale AIS: passage lifecycle skipped for this check'
+      );
+    } else if (lifecycleMoving) {
       // Vessel is moving
       if (activePassage.length > 0) {
         app.logger.info(`Vessel is moving and passage entry ${activePassage[0].id} is already being tracked`);
@@ -1615,7 +1635,12 @@ export function register(app: App, fastify: FastifyInstance) {
         let lastMovingIdx = -1;
         checksSinceStart.forEach((c, i) => { if (c.is_moving) lastMovingIdx = i; });
         const stopCheck = checksSinceStart[lastMovingIdx + 1] ?? null;
-        const end_time = stopCheck ? stopCheck.check_time : check_time;
+        // After a day of stale data, the passage ends at the last real fix (the last
+        // time the position changed), never before it started.
+        const staleEnd = freshness.stale && freshness.staleSince
+          ? new Date(Math.max(freshness.staleSince.getTime(), start_time.getTime()))
+          : null;
+        const end_time = staleEnd ?? (stopCheck ? stopCheck.check_time : check_time);
 
         const duration_ms = end_time.getTime() - start_time.getTime();
         const duration_hours = Math.round((duration_ms / (1000 * 60 * 60)) * 100) / 100;
@@ -1623,8 +1648,8 @@ export function register(app: App, fastify: FastifyInstance) {
         // Calculate distance from start to end position
         const startLat = open_entry[0].start_latitude != null ? parseFloat(String(open_entry[0].start_latitude)) : null;
         const startLon = open_entry[0].start_longitude != null ? parseFloat(String(open_entry[0].start_longitude)) : null;
-        const endLat = stopCheck?.latitude != null ? parseFloat(String(stopCheck.latitude)) : ais_data.latitude;
-        const endLon = stopCheck?.longitude != null ? parseFloat(String(stopCheck.longitude)) : ais_data.longitude;
+        const endLat = !staleEnd && stopCheck?.latitude != null ? parseFloat(String(stopCheck.latitude)) : ais_data.latitude;
+        const endLon = !staleEnd && stopCheck?.longitude != null ? parseFloat(String(stopCheck.longitude)) : ais_data.longitude;
         let distance_nm: string | null = null;
         if (startLat !== null && startLon !== null && endLat !== null && endLon !== null) {
           const d = calculateDistanceNauticalMiles(startLat, startLon, endLat, endLon);
