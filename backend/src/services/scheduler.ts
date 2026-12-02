@@ -17,6 +17,7 @@ import { processPassageRefinements } from './passageRefinement.js';
 import { processReferrals } from './referrals.js';
 import { extendableStatuses, isCommercialSector, newLiveEntryStatus } from '../utils/passageRefinement.js';
 import { isInShiftMode } from './shifts.js';
+import { assessFixFreshness, loadPriorChecks } from '../utils/aisFreshness.js';
 
 const SCHEDULER_CHECK_INTERVAL_MS = 60 * 1000; // Check every minute
 const LOCATION_CHANGE_THRESHOLD = 0.1; // degrees (latitude/longitude)
@@ -524,6 +525,35 @@ async function processScheduledTask(
   // Store the AIS check result
   const check_time = new Date();
 
+  // Stale AIS guard: a frozen "last known" fix that still reports underway speed
+  // must not keep the vessel on the underway poll or feed the passage rules.
+  const freshness = assessFixFreshness({
+    now: check_time,
+    speedKnots: ais_data.speed_knots,
+    latitude: ais_data.latitude,
+    longitude: ais_data.longitude,
+    fixTime: ais_data.timestamp,
+    priorChecks: await loadPriorChecks(app, vesselId),
+  });
+  const effectivelyMoving = ais_data.is_moving && !freshness.stale;
+  if (freshness.stale) {
+    app.logger.warn(
+      {
+        taskId,
+        vesselId,
+        mmsi,
+        reason: freshness.reason,
+        staleSince: freshness.staleSince?.toISOString(),
+        fixTime: ais_data.timestamp?.toISOString?.() ?? null,
+        speed: ais_data.speed_knots,
+        latitude: ais_data.latitude,
+        longitude: ais_data.longitude,
+        pollHours: freshness.pollHours,
+      },
+      `Stale AIS for ${vessel_name} (MMSI: ${mmsi}): ${ais_data.speed_knots} kn reported but no fresh fix since ${freshness.staleSince?.toISOString()} (${freshness.reason}); treating as not underway, next check in ${freshness.pollHours}h`
+    );
+  }
+
   app.logger.debug(
     {
       taskId,
@@ -641,6 +671,11 @@ async function processScheduledTask(
     const shiftMode = user_id ? await isInShiftMode(app, user_id, user.vessel_sector) : false;
     if (shiftMode) {
       app.logger.info({ vesselId, userId: user_id }, 'Shift mode: AIS passage tracking skipped');
+    } else if (freshness.stale) {
+      // A stale fix carries no new information about the passage: the vessel is
+      // where it was at its last real fix. Leave the entry as the last fresh check
+      // left it; when a fresh fix arrives the normal rules pick the passage up.
+      app.logger.info({ vesselId, mmsi }, 'Stale AIS: passage handling skipped for this check');
     } else {
       // First check for offshore passages (long gaps with significant distance)
       await handleOffshorePassage(app, vesselId, vessel_name, mmsi, user_id, ais_check, taskId, entryStatus);
@@ -649,14 +684,17 @@ async function processScheduledTask(
       await handleSeaTimeEntries(app, vessel, vesselId, vessel_name, mmsi, ais_data.is_moving, check_time, taskId, user_id, entryStatus, user.vessel_sector);
     }
 
-    if (ais_data.is_moving === true && user.on_board === false) {
+    if (effectivelyMoving && user.on_board === false) {
       await maybeSendUnderwayAlert(app, user, vessel_name, check_time);
     }
   }
 
   // Adaptive interval: shorter checks when underway, longer when stationary.
-  // 30 min when moving, 6 hours when stationary, default otherwise.
-  const adaptiveIntervalHours = computeNextRunInterval(interval_hours, ais_data.is_moving ?? null);
+  // 30 min when moving, 6 hours when stationary, default otherwise. Stale data
+  // gets its own rate (2 h, then 6 h once it is a day old).
+  const adaptiveIntervalHours = freshness.stale && freshness.pollHours !== null
+    ? freshness.pollHours
+    : computeNextRunInterval(interval_hours, ais_data.is_moving ?? null);
   const nextRunTime = new Date(check_time.getTime() + adaptiveIntervalHours * 60 * 60 * 1000);
   const intervalHours = adaptiveIntervalHours;
 
