@@ -54,6 +54,8 @@ describe("NOSTROMO: frozen Datalastic fix at 12.1 kn", () => {
     expect(f.staleSince!.toISOString()).toBe("2026-11-12T07:11:00.000Z");
     expect(f.dead).toBe(false);
     expect(f.pollHours).toBe(STALE_POLL_HOURS);
+    // Nothing new since the previous check: the scheduler skips passage handling.
+    expect(f.samePositionAsLastCheck).toBe(true);
   });
 
   test("three weeks later (today) it is dead: stationary 6 h poll, stale since the last real fix", () => {
@@ -70,13 +72,12 @@ describe("NOSTROMO: frozen Datalastic fix at 12.1 kn", () => {
     expect(f.staleSince!.toISOString()).toBe("2026-11-12T07:11:00.000Z");
   });
 
-  test("without a provider timestamp, the frozen position alone marks it stale", () => {
-    // Fetchers stamp a fix with the time of the call when the provider sends none.
+  test("without a provider fix time, the frozen position alone marks it stale", () => {
     const now = t("2026-11-12T09:41:03Z");
     const f = assessFixFreshness({
       now,
       ...nostromoFix,
-      fixTime: now,
+      fixTime: null,
       priorChecks: [...nostromoBefore, ...frozenChecks(NOSTROMO_FIRST_FROZEN_CHECK, now, "37.141640", "11.811811", "12.10")],
     });
     expect(f.stale).toBe(true);
@@ -89,13 +90,13 @@ describe("NOSTROMO: frozen Datalastic fix at 12.1 kn", () => {
   test("frozen position: one earlier match, or a span under 45 min, is not enough", () => {
     const now = t("2026-11-12T08:39:01Z");
     const oneMatch = assessFixFreshness({
-      now, ...nostromoFix, fixTime: now,
+      now, ...nostromoFix, fixTime: null,
       priorChecks: [...nostromoBefore, { check_time: NOSTROMO_FIRST_FROZEN_CHECK, latitude: "37.141640", longitude: "11.811811", speed_knots: "12.10" }],
     });
     expect(oneMatch.stale).toBe(false);
 
     const shortSpan = assessFixFreshness({
-      now, ...nostromoFix, fixTime: now,
+      now, ...nostromoFix, fixTime: null,
       priorChecks: [
         { check_time: t("2026-11-12T08:10:00Z"), latitude: "37.141640", longitude: "11.811811", speed_knots: "12.10" },
         { check_time: t("2026-11-12T08:25:00Z"), latitude: "37.141640", longitude: "11.811811", speed_knots: "12.10" },
@@ -123,7 +124,7 @@ describe("normal vessels are untouched", () => {
       fixTime: t("2026-11-26T14:23:49Z"),
       priorChecks: underway,
     });
-    expect(f).toEqual({ stale: false, reason: null, staleSince: null, dead: false, pollHours: null });
+    expect(f).toEqual({ stale: false, reason: null, staleSince: null, dead: false, pollHours: null, samePositionAsLastCheck: false });
   });
 
   test("sparse coverage (fix 48 min old) is still fresh", () => {
@@ -186,5 +187,55 @@ describe("normal vessels are untouched", () => {
       priorChecks: underway,
     });
     expect(f.stale).toBe(false);
+  });
+
+  test("a repeated position with a fresh, advancing fix time is NOT stale", () => {
+    // Prod, 11 Nov 2026, Atlantic crossing: Datalastic returned 21.821700, -21.881700 at
+    // 9.6 kn on four checks in a row while the fix time kept moving (4 to 8 min old).
+    const prior: PriorCheck[] = [
+      { check_time: t("2026-11-11T11:52:29Z"), latitude: "21.821700", longitude: "-21.881700", speed_knots: "9.60" },
+      { check_time: t("2026-11-11T12:23:30Z"), latitude: "21.821700", longitude: "-21.881700", speed_knots: "9.60" },
+      { check_time: t("2026-11-11T12:54:31Z"), latitude: "21.821700", longitude: "-21.881700", speed_knots: "9.60" },
+    ];
+    const f = assessFixFreshness({
+      now: t("2026-11-11T13:25:32Z"),
+      speedKnots: 9.6,
+      latitude: 21.8217,
+      longitude: -21.8817,
+      fixTime: t("2026-11-11T13:19:00Z"),
+      priorChecks: prior,
+    });
+    expect(f.stale).toBe(false);
+  });
+
+  test("a late fix with a NEW position is stale for polling but still counts for the passage", () => {
+    // Prod, 29 Nov 2026: a fresh position arrived already 291 min old.
+    const f = assessFixFreshness({
+      now: t("2026-11-29T21:10:05Z"),
+      speedKnots: 17.2,
+      latitude: 36.5,
+      longitude: 14.2,
+      fixTime: t("2026-11-29T16:19:00Z"),
+      priorChecks: [{ check_time: t("2026-11-29T20:39:00Z"), latitude: "36.1", longitude: "14.9", speed_knots: "17.2" }],
+    });
+    expect(f.stale).toBe(true);
+    expect(f.pollHours).toBe(STALE_POLL_HOURS);
+    expect(f.samePositionAsLastCheck).toBe(false);
+  });
+
+  test("anchoring mid-passage: the stop at under 2 kn is never judged, whatever the fix age", () => {
+    const f = assessFixFreshness({
+      now: t("2026-11-20T10:00:00Z"),
+      speedKnots: 0.3,
+      latitude: 39.5,
+      longitude: 2.6,
+      fixTime: t("2026-11-20T04:00:00Z"),
+      priorChecks: [
+        { check_time: t("2026-11-20T09:00:00Z"), latitude: "39.5", longitude: "2.6", speed_knots: "0.3" },
+        { check_time: t("2026-11-20T08:00:00Z"), latitude: "39.4", longitude: "2.5", speed_knots: "8.0" },
+      ],
+    });
+    expect(f.stale).toBe(false);
+    expect(f.pollHours).toBeNull();
   });
 });

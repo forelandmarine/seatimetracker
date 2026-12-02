@@ -14,10 +14,16 @@
  *
  * 1. Fix age: the AIS message timestamp the provider returns. Live fixes in
  *    coverage are minutes old (sparse coverage: up to about 50 minutes).
- * 2. Frozen position: the same position on consecutive checks while each one
- *    reports underway speed, over a span no moving vessel could sit still for.
- *    This catches providers that send no timestamp (the fetchers then stamp
- *    the fix with the time of the call, so its age reads as zero).
+ * 2. Frozen position, only when the provider sent no fix time: the same
+ *    position on consecutive checks while each one reports underway speed,
+ *    over a span no moving vessel could sit still for. A repeated position is
+ *    not stale by itself: in prod (Nov 2026) an Atlantic crossing got the
+ *    identical position at 9.6 kn for 1.5 h with fix times 4 to 8 minutes old.
+ *    So when a fix time exists, it alone decides.
+ *
+ * Only a reported speed over 2 kn is ever judged. A vessel at anchor, moored or
+ * loitering below 2 kn is untouched, as is one loitering faster on a position
+ * that keeps changing with a fresh fix.
  *
  * A stale vessel is polled at a reduced rate rather than the stationary one at
  * first, because a vessel out of coverage mid-crossing reappears hours later
@@ -76,9 +82,27 @@ export type FixFreshness = {
   dead: boolean;
   /** Poll interval to use while stale; null when the fix is fresh. */
   pollHours: number | null;
+  /**
+   * The position is the one the newest earlier check already had. A stale fix
+   * with a new position (a late fix: real movement, reported late) still
+   * carries passage information and must not be skipped.
+   */
+  samePositionAsLastCheck: boolean;
 };
 
-const FRESH: FixFreshness = { stale: false, reason: null, staleSince: null, dead: false, pollHours: null };
+const fresh = (samePositionAsLastCheck: boolean): FixFreshness => ({
+  stale: false, reason: null, staleSince: null, dead: false, pollHours: null, samePositionAsLastCheck,
+});
+
+const samePosition = (c: PriorCheck, latitude: number, longitude: number): boolean => {
+  const lat = num(c.latitude);
+  const lon = num(c.longitude);
+  return (
+    lat !== null && lon !== null &&
+    Math.abs(lat - latitude) <= SAME_POSITION_DEGREES &&
+    Math.abs(lon - longitude) <= SAME_POSITION_DEGREES
+  );
+};
 
 const num = (v: string | number | null | undefined): number | null => {
   if (v === null || v === undefined) return null;
@@ -88,6 +112,7 @@ const num = (v: string | number | null | undefined): number | null => {
 
 /**
  * Decide whether a fix that reports the vessel underway is stale.
+ * `fixTime` is the provider's fix time, or null when it sent none.
  * `priorChecks` are this vessel's earlier checks (any order), not including this one.
  */
 export function assessFixFreshness(params: {
@@ -99,10 +124,14 @@ export function assessFixFreshness(params: {
   priorChecks: PriorCheck[];
 }): FixFreshness {
   const { now, speedKnots, latitude, longitude, fixTime, priorChecks } = params;
+  const newestFirst = [...priorChecks].sort((a, b) => b.check_time.getTime() - a.check_time.getTime());
+  const samePositionAsLastCheck =
+    latitude !== null && longitude !== null && newestFirst.length > 0 &&
+    samePosition(newestFirst[0], latitude, longitude);
 
   // Only a vessel that looks underway can be wrongly underway. A stopped one is
   // already polled at the slow rate and never opens a passage.
-  if (speedKnots === null || !(speedKnots > MOVING_SPEED_KNOTS)) return FRESH;
+  if (speedKnots === null || !(speedKnots > MOVING_SPEED_KNOTS)) return fresh(samePositionAsLastCheck);
 
   const candidates: Array<{ reason: 'fix_age' | 'frozen_position'; since: Date }> = [];
 
@@ -112,21 +141,14 @@ export function assessFixFreshness(params: {
     if (ageMs >= STALE_FIX_HOURS * HOUR_MS) candidates.push({ reason: 'fix_age', since: fixTime });
   }
 
-  // 2. Frozen position: walk back through the newest checks while each one sits
-  // on this position at underway speed.
-  if (latitude !== null && longitude !== null) {
-    const newestFirst = [...priorChecks].sort((a, b) => b.check_time.getTime() - a.check_time.getTime());
+  // 2. Frozen position, only without a fix time: walk back through the newest
+  // checks while each one sits on this position at underway speed.
+  if (!fixTime && latitude !== null && longitude !== null) {
     let oldestSame: Date | null = null;
     let run = 0;
     for (const c of newestFirst) {
-      const lat = num(c.latitude);
-      const lon = num(c.longitude);
       const spd = num(c.speed_knots);
-      const same =
-        lat !== null && lon !== null &&
-        Math.abs(lat - latitude) <= SAME_POSITION_DEGREES &&
-        Math.abs(lon - longitude) <= SAME_POSITION_DEGREES;
-      if (!same || spd === null || !(spd > MOVING_SPEED_KNOTS)) break;
+      if (!samePosition(c, latitude, longitude) || spd === null || !(spd > MOVING_SPEED_KNOTS)) break;
       run++;
       oldestSame = c.check_time;
     }
@@ -139,11 +161,9 @@ export function assessFixFreshness(params: {
     }
   }
 
-  if (candidates.length === 0) return FRESH;
+  if (candidates.length === 0) return fresh(samePositionAsLastCheck);
 
-  // The earliest estimate is the better one: the fix timestamp is the true last
-  // fix, while the frozen run only starts at the first check that saw it.
-  const best = candidates.reduce((a, b) => (b.since.getTime() < a.since.getTime() ? b : a));
+  const best = candidates[0];
   const dead = now.getTime() - best.since.getTime() >= DEAD_AFTER_HOURS * HOUR_MS;
   return {
     stale: true,
@@ -151,6 +171,7 @@ export function assessFixFreshness(params: {
     staleSince: best.since,
     dead,
     pollHours: dead ? DEAD_POLL_HOURS : STALE_POLL_HOURS,
+    samePositionAsLastCheck,
   };
 }
 

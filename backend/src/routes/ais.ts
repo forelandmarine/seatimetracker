@@ -149,6 +149,8 @@ interface AISVesselData {
   course: number | null;
   heading: number | null;
   timestamp: Date | null;
+  /** False when the provider sent no usable fix time and `timestamp` is the time of the call. */
+  timestamp_from_provider?: boolean;
   status: string | null;
   destination: string | null;
   eta: string | null;
@@ -350,6 +352,8 @@ async function fetchVesselAISDataFromDatalastic(
 
     // Parse timestamp - handle ISO strings and numeric timestamps
     let timestamp: Date;
+    // Used when the provider sends no usable fix time, so callers can tell the two apart
+    const timestampFallback = new Date();
     const receivedValue = getValue('timestamp');
 
     if (receivedValue) {
@@ -359,11 +363,11 @@ async function fetchVesselAISDataFromDatalastic(
           timestamp = new Date(receivedValue);
           if (isNaN(timestamp.getTime())) {
             logger.warn(`Invalid timestamp from Datalastic for MMSI ${mmsi}: ${receivedValue}`);
-            timestamp = new Date();
+            timestamp = timestampFallback;
           }
         } catch (e) {
           logger.warn(`Failed to parse Datalastic timestamp: ${receivedValue}`);
-          timestamp = new Date();
+          timestamp = timestampFallback;
         }
       } else {
         // Parse numeric timestamp
@@ -377,12 +381,12 @@ async function fetchVesselAISDataFromDatalastic(
           }
         } else {
           logger.warn(`Invalid numeric timestamp from Datalastic for MMSI ${mmsi}: ${receivedValue}`);
-          timestamp = new Date();
+          timestamp = timestampFallback;
         }
       }
     } else {
       logger.debug(`No timestamp in Datalastic response for MMSI ${mmsi}, using current time`);
-      timestamp = new Date();
+      timestamp = timestampFallback;
     }
 
     const is_moving = speed !== null && speed > MOVING_SPEED_THRESHOLD;
@@ -401,6 +405,7 @@ async function fetchVesselAISDataFromDatalastic(
       course,
       heading,
       timestamp,
+      timestamp_from_provider: timestamp !== timestampFallback,
       status,
       destination,
       eta,
@@ -607,6 +612,8 @@ async function fetchVesselAISDataFromBase44(
 
     // Parse timestamp - handle ISO strings and numeric timestamps
     let timestamp: Date;
+    // Used when the provider sends no usable fix time, so callers can tell the two apart
+    const timestampFallback = new Date();
     const timestampValue = getValue('timestamp');
 
     if (timestampValue) {
@@ -616,11 +623,11 @@ async function fetchVesselAISDataFromBase44(
           timestamp = new Date(timestampValue);
           if (isNaN(timestamp.getTime())) {
             logger.warn(`Invalid timestamp from Base44 for MMSI ${mmsi}: ${timestampValue}`);
-            timestamp = new Date();
+            timestamp = timestampFallback;
           }
         } catch (e) {
           logger.warn(`Failed to parse Base44 timestamp: ${timestampValue}`);
-          timestamp = new Date();
+          timestamp = timestampFallback;
         }
       } else {
         // Parse numeric timestamp
@@ -634,12 +641,12 @@ async function fetchVesselAISDataFromBase44(
           }
         } else {
           logger.warn(`Invalid numeric timestamp from Base44 for MMSI ${mmsi}: ${timestampValue}`);
-          timestamp = new Date();
+          timestamp = timestampFallback;
         }
       }
     } else {
       logger.debug(`No timestamp in Base44 response for MMSI ${mmsi}, using current time`);
-      timestamp = new Date();
+      timestamp = timestampFallback;
     }
 
     // Check data freshness for Base44 (max 48 hours old)
@@ -666,6 +673,7 @@ async function fetchVesselAISDataFromBase44(
       course,
       heading,
       timestamp,
+      timestamp_from_provider: timestamp !== timestampFallback,
       status,
       destination,
       eta,
@@ -1101,6 +1109,8 @@ export async function fetchVesselAISData(
 
     // Handle timestamp - try ISO 'received' field first, then numeric timestamps
     let timestamp: Date;
+    // Used when the provider sends no usable fix time, so callers can tell the two apart
+    const timestampFallback = new Date();
     const receivedISO = getValue('received');
 
     if (receivedISO && typeof receivedISO === 'string') {
@@ -1109,13 +1119,13 @@ export async function fetchVesselAISData(
         timestamp = new Date(receivedISO);
         if (isNaN(timestamp.getTime())) {
           logger.warn(`Invalid ISO timestamp for MMSI ${mmsi}: ${receivedISO}`);
-          timestamp = new Date();
+          timestamp = timestampFallback;
         } else {
           logger.debug(`Parsed ISO timestamp for MMSI ${mmsi}: ${timestamp.toISOString()}`);
         }
       } catch (e) {
         logger.warn(`Failed to parse ISO timestamp for MMSI ${mmsi}: ${receivedISO}`);
-        timestamp = new Date();
+        timestamp = timestampFallback;
       }
     } else {
       // Fall back to numeric timestamps
@@ -1133,11 +1143,11 @@ export async function fetchVesselAISData(
           }
         } else {
           logger.warn(`Invalid numeric timestamp value for MMSI ${mmsi}: ${timestampValue}`);
-          timestamp = new Date();
+          timestamp = timestampFallback;
         }
       } else {
         logger.debug(`No timestamp in AIS response for MMSI ${mmsi}, using current time`);
-        timestamp = new Date();
+        timestamp = timestampFallback;
       }
     }
 
@@ -1192,6 +1202,7 @@ export async function fetchVesselAISData(
       course,
       heading,
       timestamp,
+      timestamp_from_provider: timestamp !== timestampFallback,
       status,
       destination,
       eta,
@@ -1402,7 +1413,7 @@ export function register(app: App, fastify: FastifyInstance) {
       speedKnots: ais_data.speed_knots,
       latitude: ais_data.latitude,
       longitude: ais_data.longitude,
-      fixTime: ais_data.timestamp,
+      fixTime: ais_data.timestamp_from_provider ? ais_data.timestamp : null,
       priorChecks: await loadPriorChecks(app, vesselId),
     });
     const lifecycleMoving = ais_data.is_moving && !freshness.stale;

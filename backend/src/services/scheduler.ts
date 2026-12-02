@@ -532,7 +532,7 @@ async function processScheduledTask(
     speedKnots: ais_data.speed_knots,
     latitude: ais_data.latitude,
     longitude: ais_data.longitude,
-    fixTime: ais_data.timestamp,
+    fixTime: ais_data.timestamp_from_provider ? ais_data.timestamp : null,
     priorChecks: await loadPriorChecks(app, vesselId),
   });
   const effectivelyMoving = ais_data.is_moving && !freshness.stale;
@@ -671,10 +671,11 @@ async function processScheduledTask(
     const shiftMode = user_id ? await isInShiftMode(app, user_id, user.vessel_sector) : false;
     if (shiftMode) {
       app.logger.info({ vesselId, userId: user_id }, 'Shift mode: AIS passage tracking skipped');
-    } else if (freshness.stale) {
-      // A stale fix carries no new information about the passage: the vessel is
-      // where it was at its last real fix. Leave the entry as the last fresh check
-      // left it; when a fresh fix arrives the normal rules pick the passage up.
+    } else if (freshness.stale && freshness.samePositionAsLastCheck) {
+      // A stale fix on an unchanged position carries no new information about the
+      // passage: the vessel is where it was at its last real fix, and extending the
+      // entry to this check would only add time it can't vouch for. A stale fix
+      // with a NEW position (real movement reported late) is handled as usual.
       app.logger.info({ vesselId, mmsi }, 'Stale AIS: passage handling skipped for this check');
     } else {
       // First check for offshore passages (long gaps with significant distance)
