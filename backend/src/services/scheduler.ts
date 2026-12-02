@@ -1,4 +1,4 @@
-import { eq, and, desc, isNotNull, lte, gte, isNull, sql, inArray, ne } from 'drizzle-orm';
+import { eq, and, desc, isNotNull, lte, gte, lt, isNull, sql, inArray, ne, or, like } from 'drizzle-orm';
 import { formatHoursMinutes } from '../utils/duration.js';
 import * as schema from '../db/schema.js';
 import * as authSchema from '../db/auth-schema.js';
@@ -18,6 +18,7 @@ import { processReferrals } from './referrals.js';
 import { extendableStatuses, isCommercialSector, newLiveEntryStatus } from '../utils/passageRefinement.js';
 import { isInShiftMode } from './shifts.js';
 import { assessFixFreshness, loadPriorChecks } from '../utils/aisFreshness.js';
+import { passageAcrossGap, subtractIntervals, positionAt, gapNote, gapWindowAction, GAP_NOTE_PREFIX, GAP_MIN_HOURS, type GapPassage } from '../utils/aisGap.js';
 
 const SCHEDULER_CHECK_INTERVAL_MS = 60 * 1000; // Check every minute
 const LOCATION_CHANGE_THRESHOLD = 0.1; // degrees (latitude/longitude)
@@ -527,12 +528,13 @@ async function processScheduledTask(
 
   // Stale AIS guard: a frozen "last known" fix that still reports underway speed
   // must not keep the vessel on the underway poll or feed the passage rules.
+  const freshFixTime = ais_data.timestamp_from_provider ? ais_data.timestamp : null;
   const freshness = assessFixFreshness({
     now: check_time,
     speedKnots: ais_data.speed_knots,
     latitude: ais_data.latitude,
     longitude: ais_data.longitude,
-    fixTime: ais_data.timestamp_from_provider ? ais_data.timestamp : null,
+    fixTime: freshFixTime,
     priorChecks: await loadPriorChecks(app, vesselId),
   });
   const effectivelyMoving = ais_data.is_moving && !freshness.stale;
@@ -678,11 +680,13 @@ async function processScheduledTask(
       // with a NEW position (real movement reported late) is handled as usual.
       app.logger.info({ vesselId, mmsi }, 'Stale AIS: passage handling skipped for this check');
     } else {
-      // First check for offshore passages (long gaps with significant distance)
-      await handleOffshorePassage(app, vesselId, vessel_name, mmsi, user_id, ais_check, taskId, entryStatus);
+      // First a passage across an AIS gap (vessel reappearing after hours out of coverage)
+      const gapHandled = await handleAisGap(
+        app, vessel, vesselId, vessel_name, mmsi, user_id, ais_check, freshFixTime, !freshness.stale, entryStatus, user.vessel_sector
+      );
 
-      // Then handle regular 2-hour window detections
-      await handleSeaTimeEntries(app, vessel, vesselId, vessel_name, mmsi, ais_data.is_moving, check_time, taskId, user_id, entryStatus, user.vessel_sector);
+      // Then regular 2-hour window detections, unless the gap logic has this window
+      if (!gapHandled) await handleSeaTimeEntries(app, vessel, vesselId, vessel_name, mmsi, ais_data.is_moving, check_time, taskId, user_id, entryStatus, user.vessel_sector);
     }
 
     if (effectivelyMoving && user.on_board === false) {
@@ -802,200 +806,241 @@ function getCalendarDay(date: Date): string {
 }
 
 /**
- * Detect and handle offshore passages (vessel travels > 50nm with 3+ days gap in AIS data)
- * Creates sea time entries for each calendar day in the gap
+ * Passages across an AIS gap (see utils/aisGap.ts).
+ *
+ * On the check where a vessel reappears at a new position after holding its old
+ * one for hours, log what it did in between: the whole gap for a crossing, or an
+ * estimated arrival or departure. Then, until the two-hour look-back of
+ * handleSeaTimeEntries has moved past the gap (it would still compare with the
+ * pre-gap position and see a jump of hundreds of miles), keep the gap entry
+ * running to each fresh underway check here instead.
+ *
+ * Returns true when this check's live window is handled here, so
+ * handleSeaTimeEntries must not run for it.
  */
-async function handleOffshorePassage(
+async function handleAisGap(
   app: App,
+  vessel: typeof schema.vessels.$inferSelect,
   vesselId: string,
   vessel_name: string,
   mmsi: string,
   userId: string,
   currentCheck: typeof schema.ais_checks.$inferSelect,
-  taskId: string,
-  entryStatus: 'pending' | 'off_board'
-): Promise<void> {
+  fixTime: Date | null,
+  currentIsFresh: boolean,
+  entryStatus: 'pending' | 'off_board',
+  userSector?: string | null
+): Promise<boolean> {
   try {
-    // Get all AIS checks for this vessel, ordered by time
-    const allChecks = await app.db
+    const num = (v: unknown) => (v != null ? parseFloat(String(v)) : NaN);
+    const samePos = (aLat: unknown, aLon: unknown, bLat: unknown, bLon: unknown) =>
+      Math.abs(num(aLat) - num(bLat)) <= 0.00001 && Math.abs(num(aLon) - num(bLon)) <= 0.00001;
+    const curLat = num(currentCheck.latitude);
+    const curLon = num(currentCheck.longitude);
+    if (isNaN(curLat) || isNaN(curLon) || (curLat === 0 && curLon === 0)) return false;
+    const curSpeed = currentCheck.speed_knots != null ? parseFloat(String(currentCheck.speed_knots)) : null;
+
+    const [prev] = await app.db
       .select()
       .from(schema.ais_checks)
-      .where(eq(schema.ais_checks.vessel_id, vesselId))
-      .orderBy(schema.ais_checks.check_time);
+      .where(and(eq(schema.ais_checks.vessel_id, vesselId), lt(schema.ais_checks.check_time, currentCheck.check_time)))
+      .orderBy(desc(schema.ais_checks.check_time))
+      .limit(1);
+    if (!prev || prev.latitude == null || prev.longitude == null) return false;
 
-    if (allChecks.length < 2) {
-      app.logger.debug(
-        { vesselId, mmsi, checkCount: allChecks.length },
-        `Not enough AIS checks for offshore passage detection (need 2+)`
+    // 1. Reappearance: a new position after the old one was held for hours.
+    if (!samePos(prev.latitude, prev.longitude, curLat, curLon)) {
+      // The held position was first seen on the check after the last one elsewhere.
+      const [elsewhere] = await app.db
+        .select({ check_time: schema.ais_checks.check_time })
+        .from(schema.ais_checks)
+        .where(and(
+          eq(schema.ais_checks.vessel_id, vesselId),
+          lt(schema.ais_checks.check_time, prev.check_time),
+          or(ne(schema.ais_checks.latitude, prev.latitude), ne(schema.ais_checks.longitude, prev.longitude))
+        ))
+        .orderBy(desc(schema.ais_checks.check_time))
+        .limit(1);
+      const [firstSeen] = await app.db
+        .select({ check_time: schema.ais_checks.check_time })
+        .from(schema.ais_checks)
+        .where(and(
+          eq(schema.ais_checks.vessel_id, vesselId),
+          gte(schema.ais_checks.check_time, elsewhere ? new Date(elsewhere.check_time.getTime() + 1) : new Date(0)),
+          lte(schema.ais_checks.check_time, prev.check_time)
+        ))
+        .orderBy(schema.ais_checks.check_time)
+        .limit(1);
+      const gapStart = firstSeen?.check_time ?? prev.check_time;
+      const gapEnd = fixTime && fixTime > gapStart && fixTime <= currentCheck.check_time ? fixTime : currentCheck.check_time;
+
+      const verdict = passageAcrossGap(
+        {
+          time: gapStart,
+          latitude: num(prev.latitude),
+          longitude: num(prev.longitude),
+          speedKnots: prev.speed_knots != null ? parseFloat(String(prev.speed_knots)) : null,
+        },
+        { time: gapEnd, latitude: curLat, longitude: curLon, speedKnots: curSpeed }
       );
-      return;
-    }
 
-    // Find the previous check (the one before current)
-    const previousCheckIndex = allChecks.findIndex(c => c.id === currentCheck.id) - 1;
-    if (previousCheckIndex < 0) {
-      app.logger.debug({ vesselId, mmsi }, 'Current check is the first check, skipping offshore passage detection');
-      return;
-    }
-
-    const previousCheck = allChecks[previousCheckIndex];
-
-    // Check if both positions have valid coordinates
-    if (!previousCheck.latitude || !previousCheck.longitude || !currentCheck.latitude || !currentCheck.longitude) {
-      app.logger.debug(
-        { vesselId, mmsi },
-        `Missing position data in checks, skipping offshore passage detection`
-      );
-      return;
-    }
-
-    // Calculate time gap in days
-    const timeDiffMs = currentCheck.check_time.getTime() - previousCheck.check_time.getTime();
-    const daysBetween = timeDiffMs / (1000 * 60 * 60 * 24);
-
-    // Check if gap is at least 3 days
-    if (daysBetween < 3) {
-      app.logger.debug(
-        { vesselId, mmsi, daysBetween: Math.round(daysBetween * 100) / 100 },
-        `Gap too short for offshore passage (need 3+ days, got ${Math.round(daysBetween * 100) / 100})`
-      );
-      return;
-    }
-
-    // Calculate distance between previous and current positions
-    const prevLat = parseFloat(String(previousCheck.latitude));
-    const prevLng = parseFloat(String(previousCheck.longitude));
-    const currLat = parseFloat(String(currentCheck.latitude));
-    const currLng = parseFloat(String(currentCheck.longitude));
-
-    const distanceNm = calculateDistanceNauticalMiles(prevLat, prevLng, currLat, currLng);
-
-    // Check if distance is > 50nm (offshore passage threshold)
-    if (distanceNm <= 50) {
-      app.logger.debug(
-        { vesselId, mmsi, distanceNm, threshold: 50 },
-        `Distance too short for offshore passage (need >50nm, got ${distanceNm}nm)`
-      );
-      return;
-    }
-
-    // Reject implausible distances — likely bad AIS data (e.g., 0,0 coordinates)
-    const MAX_OFFSHORE_DISTANCE_NM = 5000; // generous for multi-day ocean crossings
-    if (distanceNm > MAX_OFFSHORE_DISTANCE_NM) {
-      app.logger.warn(
-        { vesselId, mmsi, distanceNm, maxPlausible: MAX_OFFSHORE_DISTANCE_NM },
-        `Offshore passage distance implausible (${distanceNm} nm), likely bad AIS data — skipping`
-      );
-      return;
-    }
-
-    // Offshore passage detected!
-    const daysCount = Math.ceil(daysBetween);
-
-    app.logger.info(
-      {
-        taskId,
-        vesselId,
-        mmsi,
-        userId,
-        distanceNm,
-        daysBetween: Math.round(daysBetween * 100) / 100,
-        daysCount,
-        previousCheckTime: previousCheck.check_time.toISOString(),
-        currentCheckTime: currentCheck.check_time.toISOString(),
-      },
-      `Offshore passage detected for vessel ${vessel_name} (MMSI: ${mmsi}): ${distanceNm}nm over ${Math.round(daysBetween * 100) / 100} days, creating ${daysCount} sea day entries`
-    );
-
-    // Generate sea time entries for each day in the gap (including end day, excluding start day)
-    const entriesCreated: string[] = [];
-
-    for (let dayOffset = 1; dayOffset <= daysCount; dayOffset++) {
-      // Calculate the calendar day (starting from day after previous check)
-      const dayDate = new Date(previousCheck.check_time.getTime() + dayOffset * 24 * 60 * 60 * 1000);
-
-      // Create start time as 00:00:00 UTC for that day
-      const startTime = new Date(Date.UTC(
-        dayDate.getUTCFullYear(),
-        dayDate.getUTCMonth(),
-        dayDate.getUTCDate(),
-        0, 0, 0, 0
-      ));
-
-      // Create end time as 23:59:59 UTC for that day
-      const endTime = new Date(Date.UTC(
-        dayDate.getUTCFullYear(),
-        dayDate.getUTCMonth(),
-        dayDate.getUTCDate(),
-        23, 59, 59, 999
-      ));
-
-      try {
-        const [entry] = await app.db
-          .insert(schema.sea_time_entries)
-          .values({
-            user_id: userId,
-            vessel_id: vesselId,
-            start_time: startTime,
-            end_time: endTime,
-            duration_hours: '24',
-            sea_days: 1,
-            start_latitude: String(prevLat),
-            start_longitude: String(prevLng),
-            end_latitude: String(currLat),
-            end_longitude: String(currLng),
-            status: entryStatus,
-            service_type: 'actual_sea_service',
-            mca_compliant: true, // 24 hours > 4 hour requirement
-            is_stationary: false,
-            distance_nm: String(distanceNm),
-            notes: `Offshore passage detected: vessel traveled ${distanceNm} nm over ${Math.round(daysBetween * 100) / 100} days. Estimated sea day.`,
-          })
-          .returning();
-
-        entriesCreated.push(entry.id);
-        await enrichEntryClassification(app, entry);
-
+      if (verdict.passage) {
+        const passage = verdict.passage;
+        // Underway at the reappearance check: run the entry to it, as live entries do.
+        const end = passage.kind === 'arrival' ? passage.end : currentCheck.check_time;
+        await createGapEntries(app, vessel, vesselId, vessel_name, userId, { ...passage, end }, gapStart, gapEnd, entryStatus, userSector);
+        return true;
+      }
+      if (gapEnd.getTime() - gapStart.getTime() >= GAP_MIN_HOURS * 3_600_000) {
         app.logger.info(
-          {
-            taskId,
-            vesselId,
-            mmsi,
-            entryId: entry.id,
-            dayDate: getCalendarDay(dayDate),
-            startTime: startTime.toISOString(),
-            endTime: endTime.toISOString(),
-            durationHours: 24,
-            seaDays: 1,
-            mcaCompliant: true,
-          },
-          `Created offshore passage sea day entry for ${getCalendarDay(dayDate)}: ${entry.id}`
-        );
-      } catch (error) {
-        app.logger.error(
-          { err: error, vesselId, mmsi, dayOffset, dayDate: getCalendarDay(dayDate) },
-          `Failed to create offshore passage entry for day offset ${dayOffset}`
+          { vesselId, mmsi, gapStart: gapStart.toISOString(), gapEnd: gapEnd.toISOString(), reason: verdict.reason },
+          `AIS gap for ${vessel_name} not logged as passage: ${verdict.reason}`
         );
       }
     }
 
+    // 2. Just after a logged gap: the two-hour look-back still reaches the
+    // pre-gap position. Keep the gap entry running instead.
+    const [gapEntry] = await app.db
+      .select()
+      .from(schema.sea_time_entries)
+      .where(and(
+        eq(schema.sea_time_entries.vessel_id, vesselId),
+        eq(schema.sea_time_entries.user_id, userId),
+        ne(schema.sea_time_entries.status, 'rejected'),
+        like(schema.sea_time_entries.notes, `${GAP_NOTE_PREFIX}%`),
+        gte(schema.sea_time_entries.end_time, new Date(currentCheck.check_time.getTime() - 6 * 3_600_000))
+      ))
+      .orderBy(desc(schema.sea_time_entries.end_time))
+      .limit(1);
+    if (!gapEntry?.end_time) return false;
+    const [lookBack] = await app.db
+      .select()
+      .from(schema.ais_checks)
+      .where(and(
+        eq(schema.ais_checks.vessel_id, vesselId),
+        lte(schema.ais_checks.check_time, new Date(currentCheck.check_time.getTime() - 2 * 3_600_000))
+      ))
+      .orderBy(desc(schema.ais_checks.check_time))
+      .limit(1);
+    const action = gapWindowAction({
+      lookBackAtGapStart: !!lookBack && samePos(lookBack.latitude, lookBack.longitude, gapEntry.start_latitude, gapEntry.start_longitude),
+      entryEnd: gapEntry.end_time,
+      previousCheckTime: prev.check_time,
+      currentIsFresh,
+      currentSpeedKnots: curSpeed,
+    });
+    if (action === 'none') return false;
+    if (action === 'extend') {
+      const startLat = num(gapEntry.start_latitude);
+      const startLon = num(gapEntry.start_longitude);
+      const hours = Math.round(((currentCheck.check_time.getTime() - gapEntry.start_time.getTime()) / 3_600_000) * 100) / 100;
+      const distanceNm = calculateDistanceNauticalMiles(startLat, startLon, curLat, curLon);
+      const [updated] = await app.db
+        .update(schema.sea_time_entries)
+        .set({
+          end_time: currentCheck.check_time,
+          end_latitude: String(curLat),
+          end_longitude: String(curLon),
+          duration_hours: String(hours),
+          distance_nm: String(distanceNm),
+          mca_compliant: hours >= 4,
+        })
+        .where(eq(schema.sea_time_entries.id, gapEntry.id))
+        .returning();
+      if (updated) await enrichEntryClassification(app, updated);
+      app.logger.info({ vesselId, mmsi, entryId: gapEntry.id, end: currentCheck.check_time.toISOString() }, `Extended AIS-gap passage for ${vessel_name}`);
+    }
+    return true;
+  } catch (error) {
+    app.logger.error({ err: error, vesselId, mmsi }, `AIS gap handling failed for ${vessel_name}`);
+    return false;
+  }
+}
+
+/** Insert the gap passage, minus any time the user already has an entry for. */
+async function createGapEntries(
+  app: App,
+  vessel: typeof schema.vessels.$inferSelect,
+  vesselId: string,
+  vessel_name: string,
+  userId: string,
+  passage: GapPassage,
+  gapStart: Date,
+  gapEnd: Date,
+  entryStatus: 'pending' | 'off_board',
+  userSector?: string | null
+): Promise<void> {
+  const existing = await app.db
+    .select({
+      start_time: schema.sea_time_entries.start_time,
+      end_time: schema.sea_time_entries.end_time,
+      sea_days: schema.sea_time_entries.sea_days,
+    })
+    .from(schema.sea_time_entries)
+    .where(and(
+      eq(schema.sea_time_entries.user_id, userId),
+      ne(schema.sea_time_entries.status, 'rejected'),
+      lte(schema.sea_time_entries.start_time, passage.end)
+    ));
+  const DAY_MS = 86_400_000;
+  const taken = existing.map((e) => {
+    if (e.end_time) return { start: e.start_time, end: e.end_time };
+    // Declared day entry (a date and a day count) or an open passage
+    if (e.sea_days) {
+      const d0 = Date.UTC(e.start_time.getUTCFullYear(), e.start_time.getUTCMonth(), e.start_time.getUTCDate());
+      return { start: new Date(d0), end: new Date(d0 + e.sea_days * DAY_MS) };
+    }
+    return { start: e.start_time, end: new Date() };
+  });
+  const pieces = subtractIntervals({ start: passage.start, end: passage.end }, taken);
+  const commercial = isCommercialSector(vessel.sector, userSector);
+  const notes = gapNote(passage, gapStart, gapEnd);
+
+  for (const piece of pieces) {
+    const a = positionAt(passage, piece.start);
+    const b = positionAt(passage, piece.end);
+    const hours = Math.round(((piece.end.getTime() - piece.start.getTime()) / 3_600_000) * 100) / 100;
+    const distanceNm = calculateDistanceNauticalMiles(a.latitude, a.longitude, b.latitude, b.longitude);
+    const [entry] = await app.db
+      .insert(schema.sea_time_entries)
+      .values({
+        user_id: userId,
+        vessel_id: vesselId,
+        start_time: piece.start,
+        end_time: piece.end,
+        duration_hours: String(hours),
+        start_latitude: String(a.latitude),
+        start_longitude: String(a.longitude),
+        end_latitude: String(b.latitude),
+        end_longitude: String(b.longitude),
+        status: newLiveEntryStatus(entryStatus, commercial),
+        service_type: 'actual_sea_service',
+        mca_compliant: hours >= 4,
+        distance_nm: String(distanceNm),
+        is_stationary: false,
+        notes,
+      })
+      .returning();
+    if (entry) await enrichEntryClassification(app, entry);
     app.logger.info(
       {
-        taskId,
         vesselId,
-        mmsi,
         userId,
-        entriesCreated: entriesCreated.length,
+        entryId: entry?.id,
+        kind: passage.kind,
+        start: piece.start.toISOString(),
+        end: piece.end.toISOString(),
+        hours,
         distanceNm,
-        daysBetween: Math.round(daysBetween * 100) / 100,
+        gapStart: gapStart.toISOString(),
+        gapEnd: gapEnd.toISOString(),
       },
-      `Offshore passage processing complete for vessel ${vessel_name}: created ${entriesCreated.length} sea day entries`
+      `Logged AIS-gap passage (${passage.kind}) for ${vessel_name}: ${hours} h, ${distanceNm} nm`
     );
-  } catch (error) {
-    app.logger.error(
-      { err: error, vesselId, mmsi, userId, taskId },
-      `Error processing offshore passage for vessel ${vessel_name}`
-    );
+  }
+  if (pieces.length === 0) {
+    app.logger.info({ vesselId, userId, kind: passage.kind }, `AIS-gap passage for ${vessel_name} already covered by the user's entries`);
   }
 }
 
