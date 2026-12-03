@@ -3,7 +3,7 @@ import { formatHoursMinutes } from '../utils/duration.js';
 import * as schema from '../db/schema.js';
 import * as authSchema from '../db/auth-schema.js';
 import type { App } from '../index.js';
-import { fetchVesselAISDataWithFallback, AIS_NOT_FOUND } from '../routes/ais.js';
+import { fetchScheduledAISData, AIS_NOT_FOUND } from '../routes/ais.js';
 import { processNotificationSchedules } from '../routes/notifications.js';
 import { isSubscriptionActive as checkSubscriptionActive } from '../utils/subscription.js';
 import { fetchRevenueCatSubscription } from '../routes/subscription.js';
@@ -510,7 +510,7 @@ async function processScheduledTask(
   }
 
   // Fetch current vessel AIS data using fallback chain: Datalastic → MyShipTracking → Base44
-  const { data: ais_data, apiSource } = await fetchVesselAISDataWithFallback(mmsi, app.logger, vesselId, app, user_id, true);
+  const { data: ais_data, apiSource } = await fetchScheduledAISData(mmsi, app.logger, vesselId, app, user_id);
 
   if (ais_data.error) {
     app.logger.warn(

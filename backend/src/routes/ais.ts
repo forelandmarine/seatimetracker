@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
+import { findSharedAISResponse, SHARED_API_SOURCE } from '../utils/aisShare.js';
 import { eq, desc, and, gte, isNotNull, isNull, lt, inArray } from "drizzle-orm";
 import * as schema from "../db/schema.js";
 import * as authSchema from "../db/auth-schema.js";
@@ -139,7 +140,7 @@ interface MyShipTrackingVesselResponse {
   [key: string]: any;
 }
 
-interface AISVesselData {
+export interface AISVesselData {
   name: string | null;
   mmsi: string | null;
   imo: string | null;
@@ -821,6 +822,27 @@ export async function fetchVesselAISDataWithFallback(
   }
 
   return { data: emptyAISData('All AIS data sources unavailable'), apiSource: 'failed' };
+}
+
+/**
+ * Scheduled checks: reuse another account's Datalastic answer for the same MMSI
+ * from the last few minutes (see utils/aisShare.ts), otherwise call the providers.
+ */
+export async function fetchScheduledAISData(
+  mmsi: string,
+  logger: any,
+  vesselId: string,
+  app: App,
+  userId: string,
+): Promise<{ data: AISVesselData; apiSource: string }> {
+  const shared = await findSharedAISResponse<AISVesselData>(app, mmsi, vesselId);
+  if (shared) {
+    logger.info({ mmsi, vesselId, fromVesselId: shared.fromVesselId, ageMinutes: shared.ageMinutes }, `[AIS SHARE] Reusing a ${shared.ageMinutes} min old Datalastic answer for MMSI ${mmsi} from another account's vessel: no provider call`);
+    await logAPICall(app, vesselId, userId, mmsi, DATALASTIC_API_URL, new Date(), '200', JSON.stringify(shared.data), 'success', null, SHARED_API_SOURCE);
+    await noteIdentity(app, vesselId, userId, shared.data, logger);
+    return { data: shared.data, apiSource: SHARED_API_SOURCE };
+  }
+  return fetchVesselAISDataWithFallback(mmsi, logger, vesselId, app, userId, true);
 }
 
 // Records the miss in ais_debug_logs and, the first time only, tells the user,
