@@ -100,7 +100,7 @@ describe('YOLO 39.63 m (24 Nov 2026 trial cancellation)', () => {
   it('says length_match false (so the app suggests the MMSI) when Datalastic has nothing either', async () => {
     const { d, calls } = deps(WEB_YOLOS, []);
     const res = await runVesselLookup(input(39.63), d);
-    expect(calls.find).toBe(1);
+    expect(calls.find).toBe(2); // the exact find, then the fuzzy last resort
     expect(res.length_match).toBe(false);
     expect(res.candidates.length).toBeGreaterThan(0);
   });

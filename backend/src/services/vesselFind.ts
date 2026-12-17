@@ -29,6 +29,7 @@ export async function findVesselsByNameAndLength(
   lengthMetres: number,
   logger: Logger,
   fetchImpl: FetchLike = fetch as any,
+  opts: { fuzzy?: boolean } = {},
 ): Promise<VesselFindResult> {
   const window = findLengthWindow(lengthMetres);
   const apiKey = process.env.DATALASTIC_API_KEY || '';
@@ -39,6 +40,9 @@ export async function findVesselsByNameAndLength(
     name,
     length_min: String(window.min),
     length_max: String(window.max),
+    // Fuzzy is the last resort: it finds JET STREAM for "JETSTREAM", which the
+    // exact search does not, but returns near names too (more credits).
+    ...(opts.fuzzy ? { fuzzy: '1' } : {}),
   });
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
@@ -51,7 +55,7 @@ export async function findVesselsByNameAndLength(
     const body: any = await res.json();
     const data: any[] = Array.isArray(body?.data) ? body.data : [];
     // Every row returned is a credit, used or not: logged so the cost shows in the app log.
-    logger.info?.({ name, window, credits: data.length }, 'Datalastic vessel_find');
+    logger.info?.({ name, window, fuzzy: !!opts.fuzzy, credits: data.length }, 'Datalastic vessel_find');
     return { status: 'ok', rows: rowsFromVesselFind(data), window };
   } catch (err) {
     logger.warn({ err, name, window }, 'Datalastic vessel_find error');

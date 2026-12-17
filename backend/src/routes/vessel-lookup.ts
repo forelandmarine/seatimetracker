@@ -159,8 +159,10 @@ export function register(app: App, fastify: FastifyInstance) {
     const started = Date.now();
     const result = await runVesselLookup({ typedName, length, unit, lengthMetres, limit: MAX_CANDIDATES }, {
       searchOwn: () => searchOwnData(app.db as any, typedName, app.logger),
-      searchWeb: async () => {
-        const key = `${query}|${length ?? ""}|${unit}`;
+      // name is the typed name, or it with the numeral swapped (2 <-> II) on a retry.
+      searchWeb: async (searchName) => {
+        const name = cleanVesselName(searchName);
+        const key = `${normaliseVesselName(searchName)}|${name}|${length ?? ""}|${unit}`;
         const hit = webCache.get(key);
         if (hit && Date.now() - hit.at < CACHE_MS) return { status: "yes", rows: hit.rows, fresh: false };
         if (!webSearchConfigured()) return { status: "off", rows: [], fresh: false };
@@ -172,19 +174,21 @@ export function register(app: App, fastify: FastifyInstance) {
         app.logger.info({ userId, name, length, unit, found: rows.length, ms: Date.now() - t }, "Vessel lookup (web)");
         return { status: "yes", rows, fresh: true };
       },
-      findByLength: async () => {
-        // At most one Datalastic call per search; cached a day, empty answers included.
+      findByLength: async (searchName, fuzzy = false) => {
+        // At most three Datalastic calls per search (the numeral swap, then one fuzzy
+        // last resort); cached a day, empty answers included.
+        const name = cleanVesselName(searchName);
         const w = findLengthWindow(lengthMetres!);
-        const key = `${name}|${w.min}|${w.max}`;
+        const key = `${name}|${w.min}|${w.max}${fuzzy ? "|fuzzy" : ""}`;
         const hit = findCache.get(key);
         if (hit && Date.now() - hit.at < CACHE_MS) return { status: "cached", rows: hit.rows };
         if (!vesselFindConfigured()) return { status: "off", rows: [] };
         if (!underDailyLimit(finds, userId, FIND_DAILY_LIMIT) || !underGlobalFindLimit()) return { status: "capped", rows: [] };
-        const res = await findVesselsByNameAndLength(name, lengthMetres!, app.logger);
+        const res = await findVesselsByNameAndLength(name, lengthMetres!, app.logger, fetch as any, { fuzzy });
         if (res.status !== "ok") return { status: res.status, rows: [] };
         pruneCache(findCache);
         findCache.set(key, { at: Date.now(), rows: res.rows });
-        app.logger.info({ userId, name, lengthMetres, window: res.window, found: res.rows.length }, "Vessel lookup (datalastic length fallback)");
+        app.logger.info({ userId, name, lengthMetres, window: res.window, fuzzy, found: res.rows.length }, "Vessel lookup (datalastic length fallback)");
         return { status: "yes", rows: res.rows };
       },
       // vessel_find rows are Datalastic's registry, not an AIS check: saved as datalastic, not confirmed.

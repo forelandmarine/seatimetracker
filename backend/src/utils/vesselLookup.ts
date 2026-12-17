@@ -45,6 +45,31 @@ export function normaliseVesselName(raw: string): string {
     .join(' ');
 }
 
+const ARABIC: Record<string, string> = Object.fromEntries(Object.entries(ROMAN).map(([r, a]) => [a, r]));
+
+/**
+ * The typed name with its numerals swapped, Arabic to Roman and Roman to
+ * Arabic ("Aninha 2" -> ANINHA II, "Sea Breeze III" -> SEA BREEZE 3), or null
+ * when there is nothing to swap. Our own index already matches both forms
+ * (normaliseVesselName), but Datalastic and the web search take the name as
+ * given: Datalastic finds nothing for "ANINHA 2" or "ANINHA", only "ANINHA II".
+ * Real case, 13 Dec 2026: a new user typed "Aninha 2", 30 m, got no results
+ * and left at the vessel step.
+ * The first word is never swapped ("V8 ..." or "X FACTOR" are names, not
+ * numerals), and a lone I only when it is the last word, as in normaliseVesselName.
+ */
+export function numeralVariant(raw: string): string | null {
+  const words = cleanVesselName(raw).split(' ').filter(Boolean);
+  let changed = false;
+  const out = words.map((w, i) => {
+    if (i === 0) return w;
+    if (ROMAN[w] && (w !== 'I' || i === words.length - 1)) { changed = true; return ROMAN[w]; }
+    if (ARABIC[w]) { changed = true; return ARABIC[w]; }
+    return w;
+  });
+  return changed ? out.join(' ') : null;
+}
+
 export type LengthUnit = 'm' | 'ft';
 export const FT_TO_M = 0.3048;
 
@@ -102,6 +127,8 @@ export function nameMatchScore(candidateName: string, query: string): number {
   const n = normaliseVesselName(candidateName);
   if (!n || !query) return 0;
   if (n === query) return 1;
+  // Spacing differs: "Jetstream" typed, JET STREAM on AIS.
+  if (n.replace(/ /g, '') === query.replace(/ /g, '')) return 0.95;
   if (n.startsWith(query) || query.startsWith(n)) return 0.8;
   if (n.includes(query) || (` ${query} `.includes(` ${n} `))) return 0.65;
   return trigramSimilarity(n, query) * 0.6;

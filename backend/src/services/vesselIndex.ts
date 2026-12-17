@@ -74,11 +74,14 @@ async function searchIndexTable(db: Db, query: string, logger: Logger): Promise<
   if (indexMissing) return [];
   const prefix = `${query}%`;
   const contains = `%${query}%`;
+  // Spacing ignored too: "Jetstream" finds JET STREAM and the other way round.
+  const joined = `${query.replace(/ /g, '')}%`;
   const run = (useTrgm: boolean) => db.execute(sql`
     SELECT mmsi, imo, name, call_sign, flag_iso, flag, type, length_m, year_built, former_names, source, last_confirmed_at
     FROM vessel_index
     WHERE name_norm LIKE ${prefix}
        OR name_norm LIKE ${contains}
+       OR replace(name_norm, ' ', '') LIKE ${joined}
        OR EXISTS (SELECT 1 FROM unnest(former_names) f WHERE upper(f) LIKE ${contains})
        ${useTrgm ? sql`OR similarity(name_norm, ${query}) > 0.3` : sql``}
     ORDER BY ${useTrgm ? sql`similarity(name_norm, ${query}) DESC,` : sql``} (name_norm = ${query}) DESC, updated_at DESC
